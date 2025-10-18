@@ -103,25 +103,37 @@ function parseTablesFromWordXML(xml: string): TableStructure[] {
       const headers = extractCellTexts(headerRowXml);
       console.log(`Found ${headers.length} header cells: [${headers.join(', ')}]`);
       
+      // Validate headers are clean (no XML tags)
+      const cleanHeaders = headers.map(header => {
+        if (header.includes('<') || header.includes('>')) {
+          console.warn(`⚠️ Header contains XML tags: "${header}"`);
+          const cleaned = header.replace(/<[^>]*>/g, '').trim();
+          console.log(`  Cleaned to: "${cleaned}"`);
+          return cleaned;
+        }
+        return header;
+      });
+      
       // Count data rows (excluding header)
       const rowMatches = tableXml.match(/<w:tr[^>]*>/g) || [];
       const rowCount = Math.max(0, rowMatches.length - 1); // Subtract header row
       
-      console.log(`Table ${tableIndex + 1}: ${rowCount + 1} total rows (${rowCount} data rows), ${headers.length} columns`);
+      console.log(`Table ${tableIndex + 1}: ${rowCount + 1} total rows (${rowCount} data rows), ${cleanHeaders.length} columns`);
+      console.log(`Clean headers: [${cleanHeaders.map(h => `"${h}"`).join(', ')}]`);
       
       // Extract sample data from first few rows
       const dataRows = extractDataRows(tableXml, 3); // Get first 3 data rows
       
       const tableStructure: TableStructure = {
         location: `Table ${tableIndex + 1}`,
-        headers: headers,
+        headers: cleanHeaders,
         row_count: rowCount,
-        table_type: headers.length === 2 ? 'simple_two_column' : 'multi_column_with_headers',
+        table_type: cleanHeaders.length === 2 ? 'simple_two_column' : 'multi_column_with_headers',
         data_preview: dataRows
       };
       
       console.log(`📋 Table ${tableIndex + 1} structure:`, {
-        headers: headers,
+        headers: cleanHeaders,
         rowCount: rowCount,
         dataRows: dataRows
       });
@@ -148,19 +160,95 @@ function extractCellTexts(rowXml: string): string[] {
   while ((cellMatch = cellRegex.exec(rowXml)) !== null) {
     const cellXml = cellMatch[1];
     
-    // Extract text from cell
-    const textRegex = /<w:t[^>]*>(.*?)<\/w:t>/gs;
-    const textMatch = textRegex.exec(cellXml);
+    // Extract text using a more robust approach
+    const textParts: string[] = [];
     
-    const cellText = textMatch ? textMatch[1].trim() : '';
+    // Method 1: Extract all <w:t> elements and join their content
+    const textRegex = /<w:t[^>]*>(.*?)<\/w:t>/g;
+    let textMatch;
+    
+    // Reset regex lastIndex to ensure global matching works
+    textRegex.lastIndex = 0;
+    
+    while ((textMatch = textRegex.exec(cellXml)) !== null) {
+      if (textMatch[1]) {
+        // Decode XML entities and clean the text
+        const cleanText = textMatch[1]
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+          .trim();
+        
+        if (cleanText) {
+          textParts.push(cleanText);
+          console.log(`  Found text part: "${cleanText}"`);
+        }
+      }
+    }
+    
+    // Method 2: If no text found with regex, try alternative parsing
+    if (textParts.length === 0) {
+      console.log(`  No text found with regex, trying alternative parsing...`);
+      
+      // Look for any text content between XML tags
+      const allTextMatches = cellXml.match(/>([^<]+)</g);
+      if (allTextMatches) {
+        for (const match of allTextMatches) {
+          const content = match.slice(1, -1).trim(); // Remove > and <
+          if (content && content.length > 0) {
+            textParts.push(content);
+            console.log(`  Found text via alternative parsing: "${content}"`);
+          }
+        }
+      }
+    }
+    
+    // Method 3: Ultimate fallback - strip all XML tags and clean
+    if (textParts.length === 0) {
+      console.log(`  No text found with alternative parsing, trying ultimate fallback...`);
+      const strippedText = cellXml
+        .replace(/<[^>]*>/g, '') // Remove all XML tags
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .trim();
+      
+      if (strippedText) {
+        textParts.push(strippedText);
+        console.log(`  Found text via stripping: "${strippedText}"`);
+      }
+    }
+    
+    // Join all text parts and clean up
+    const cellText = textParts.join('').trim();
+    
+    // Validate that we got clean text (no XML tags)
+    if (cellText.includes('<') || cellText.includes('>')) {
+      console.warn(`⚠️ Cell ${cellIndex} still contains XML tags: "${cellText}"`);
+      // Try one more aggressive cleanup
+      const finalClean = cellText.replace(/<[^>]*>/g, '').trim();
+      if (finalClean && finalClean !== cellText) {
+        console.log(`  Final cleanup result: "${finalClean}"`);
+        cells.push(finalClean);
+      } else {
+        cells.push(cellText); // Use as-is if we can't clean it further
+      }
+    } else {
+      cells.push(cellText);
+    }
+    
     console.log(`Cell ${cellIndex}: "${cellText}" (length: ${cellText.length})`);
-    console.log(`Cell XML: ${cellXml.substring(0, 100)}...`);
+    console.log(`Cell XML sample: ${cellXml.substring(0, 100)}...`);
     
-    cells.push(cellText);
     cellIndex++;
   }
   
   console.log(`Extracted ${cells.length} cells from row`);
+  console.log(`Clean cell texts: [${cells.map(c => `"${c}"`).join(', ')}]`);
   return cells;
 }
 

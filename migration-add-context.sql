@@ -3,3 +3,4 @@
 
 ALTER TABLE answers ADD COLUMN context TEXT;
 ALTER TABLE answers ADD COLUMN user_notes TEXT;
+

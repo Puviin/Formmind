@@ -28,6 +28,26 @@ function sanitizePattern(pattern: string): string {
     .replace(/\s+/g, '-');
 }
 
+/**
+ * Validate pattern format based on location type
+ */
+function validatePatternFormat(pattern: string, locationType: string): boolean {
+  if (!pattern || !locationType) return false;
+  
+  if (locationType === 'table') {
+    // Table patterns should be just the header text, no underscores
+    return !pattern.includes('_') && !pattern.includes('☐') && pattern.length > 0;
+  } else if (locationType === 'paragraph') {
+    // Standalone field patterns should include underscores or be checkbox text
+    return pattern.includes('_') || pattern.includes('☐') || pattern.includes(':');
+  } else if (locationType === 'cell') {
+    // Excel cell patterns can be empty or contain placeholder text
+    return true; // More lenient for Excel cells
+  }
+  
+  return true; // Default to valid for unknown types
+}
+
 // Exponential backoff retry function
 async function withRetry<T>(
   operation: () => Promise<T>,
@@ -114,16 +134,23 @@ For Excel documents:
 - Look for empty cells, cells with "___", or placeholder text
 - Each question must map to a DIFFERENT cell
 
-PATTERN TYPE IDENTIFICATION:
-- Standalone text fields: "Company Name: ___" → pattern "Company Name: ___________________________________________"
-- Table column headers: "Control Method" → pattern "Control Method" (no underscores)
-- Checkboxes: "☐ Documented Quality Policy" → pattern "☐ Documented Quality Policy"
+PATTERN TYPE IDENTIFICATION (CRITICAL):
+- Standalone text fields: "Company Name: ___" → pattern "Company Name: ___________________________________________" (include underscores)
+- Table column headers: "Control Method" → pattern "Control Method" (NO underscores, just the header text)
+- Checkboxes: "☐ Documented Quality Policy" → pattern "☐ Documented Quality Policy" (exact checkbox text)
+
+PATTERN VALIDATION RULES:
+- For table fields: pattern must be EXACTLY the column header text (e.g., "Control Method", "Frequency")
+- For standalone fields: pattern must include the label AND underscores (e.g., "Company Name: ___________________________________________")
+- For checkboxes: pattern must be the complete checkbox text (e.g., "☐ Documented Quality Policy")
+- NEVER mix patterns: table headers should NOT have underscores, standalone fields should NOT be just header text
 
 VALIDATION RULES:
 - Each question must have a unique location
 - If multiple questions could map to the same location, choose the most specific match
 - Use high confidence only when the mapping is obvious and unique
 - If uncertain about a mapping, use lower confidence or omit it
+- Validate that pattern format matches the field type (table vs standalone vs checkbox)
 
 Return a JSON object with a "placements" array containing field placement objects.`
           },
@@ -156,25 +183,51 @@ Return a JSON object with a "placements" array containing field placement object
         const question = placement.question?.toLowerCase().trim();
         const match = questionAnswerMap.get(question);
 
+        // Validate pattern format before processing
+        if (placement.pattern && placement.location) {
+          const isValidPattern = validatePatternFormat(placement.pattern, placement.location.type);
+          if (!isValidPattern) {
+            console.warn(`⚠️ Invalid pattern format for question: "${question}"`);
+            console.warn(`  Pattern: "${placement.pattern}"`);
+            console.warn(`  Location type: ${placement.location.type}`);
+            console.warn(`  Skipping this placement`);
+            continue;
+          }
+        }
+
         if (match && placement.location) {
           // Create a unique location key to prevent duplicates
-          const locationKey = placement.location.type === 'paragraph' 
-            ? `para-${placement.location.index}-${sanitizePattern(placement.pattern)}`
-            : placement.location.type === 'table'
-            ? `table-${placement.location.tableIndex}-${placement.location.rowIndex}-${placement.location.cellIndex}`
-            : placement.location.type === 'cell'
-            ? `cell-${placement.location.column}-${placement.location.row}-${placement.location.sheet || 'default'}`
-            : `unknown-${JSON.stringify(placement.location)}-${sanitizePattern(placement.pattern)}`;
+          let locationKey: string;
+          
+          if (placement.location.type === 'table') {
+            // For tables, use precise coordinates only (no pattern needed)
+            locationKey = `table-${placement.location.tableIndex}-${placement.location.rowIndex}-${placement.location.cellIndex}`;
+          } else if (placement.location.type === 'cell') {
+            // For Excel cells, use sheet and coordinates
+            locationKey = `cell-${placement.location.sheet || 'default'}-${placement.location.column}${placement.location.row}`;
+          } else if (placement.location.type === 'paragraph') {
+            // For paragraphs, include pattern hash to distinguish different fields in same paragraph
+            const patternHash = placement.pattern ? 
+              placement.pattern.replace(/[^a-zA-Z0-9]/g, '').substring(0, 20) : 
+              'no-pattern';
+            locationKey = `para-${placement.location.index}-${patternHash}`;
+          } else {
+            // Fallback for unknown types
+            locationKey = `unknown-${placement.location.type}-${JSON.stringify(placement.location).replace(/[^a-zA-Z0-9]/g, '').substring(0, 20)}`;
+          }
 
           // Check if this location is already used
           if (usedLocations.has(locationKey)) {
-            console.warn(`Location ${locationKey} already used, skipping duplicate for question: ${question}`);
+            console.warn(`⚠️ Location ${locationKey} already used, skipping duplicate for question: "${question}"`);
+            console.warn(`  Pattern: "${placement.pattern}"`);
+            console.warn(`  Location: ${JSON.stringify(placement.location)}`);
             unplaceable.push(match.question);
             continue;
           }
 
           // Add to used locations
           usedLocations.add(locationKey);
+          console.log(`✅ Location ${locationKey} assigned to question: "${question}"`);
 
           placements.push({
             question: match.question,
@@ -205,9 +258,34 @@ Return a JSON object with a "placements" array containing field placement object
 
     console.log(`Mapped ${placements.length} fields, ${unplaceable.length} unplaceable`);
 
+    // Final validation: ensure no duplicate locations
+    const finalLocationCheck = new Set<string>();
+    const validatedPlacements: FieldPlacement[] = [];
+    const duplicateQuestions: string[] = [];
+
+    for (const placement of placements) {
+      const locationKey = placement.location.type === 'table' 
+        ? `table-${placement.location.tableIndex}-${placement.location.rowIndex}-${placement.location.cellIndex}`
+        : placement.location.type === 'cell'
+        ? `cell-${placement.location.sheet || 'default'}-${placement.location.column}${placement.location.row}`
+        : placement.location.type === 'paragraph'
+        ? `para-${placement.location.index}-${placement.pattern?.replace(/[^a-zA-Z0-9]/g, '').substring(0, 20) || 'no-pattern'}`
+        : `unknown-${placement.location.type}-${JSON.stringify(placement.location).replace(/[^a-zA-Z0-9]/g, '').substring(0, 20)}`;
+
+      if (finalLocationCheck.has(locationKey)) {
+        console.warn(`⚠️ Final validation: Duplicate location ${locationKey} for question: "${placement.question}"`);
+        duplicateQuestions.push(placement.question);
+      } else {
+        finalLocationCheck.add(locationKey);
+        validatedPlacements.push(placement);
+      }
+    }
+
+    console.log(`Final validation: ${validatedPlacements.length} valid placements, ${duplicateQuestions.length} duplicates removed`);
+
     return {
-      placements,
-      unplaceable
+      placements: validatedPlacements,
+      unplaceable: [...unplaceable, ...duplicateQuestions]
     };
 
   } catch (error) {
@@ -287,6 +365,14 @@ ${structureInfo}
 
 Questions to map (with answers):
 ${matches.map((m, i) => `${i + 1}. "${m.question}" → Answer: "${m.answer}"`).join('\n')}
+
+ENHANCED AI ANALYSIS:
+- Analyze both the document structure AND the semantic meaning of questions
+- Use semantic understanding to match questions to appropriate fields
+- Consider context clues (e.g., "company name" matches "Company Name:" field)
+- For tables, match column headers to question meaning, not just text similarity
+- For standalone fields, identify exact patterns including underscores and formatting
+- For checkboxes, match the full checkbox text to the question intent
 
 `;
 

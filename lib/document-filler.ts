@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
+import { fillStandaloneFieldWithAI } from './document-field-detector';
 import type { DocumentStructure, FieldPlacementMap } from './types';
 
 /**
@@ -65,222 +66,165 @@ export async function fillWordDocument(
         
         let matched = false;
         
-        // STRATEGY 1: Label + underscore (most accurate for standalone fields)
+        // STRATEGY 1: Enhanced Label + underscore with multiple approaches
         const labelMatch = placement.pattern.match(/^(.+?):\s*(_+)$/);
         if (labelMatch) {
           const label = labelMatch[1] + ':';
           const fullPattern = escapeXml(placement.pattern);
+          
+          console.log(`🔍 Trying to match pattern: "${placement.pattern}"`);
+          console.log(`🔍 Escaped pattern: "${fullPattern}"`);
+          
           if (modifiedXml.includes(fullPattern)) {
             const replacement = escapeXml(`${label} ${placement.answer}`);
             modifiedXml = modifiedXml.replace(fullPattern, replacement);
             matched = true;
             replacementCount++;
-            console.log(`✅ Strategy 1: Label match - "${label}"`);
+            console.log(`✅ Strategy 1a: Direct pattern match - "${label}"`);
           } else {
-            // Debug: Check if the pattern exists in a different form
-            console.log(`🔍 DEBUG: Pattern not found: "${placement.pattern}"`);
-            console.log(`🔍 DEBUG: Looking for: "${fullPattern}"`);
+            // Strategy 1b: Try flexible underscore matching
+            const flexiblePattern = placement.pattern.replace(/_{10,}/, '_{5,}');
+            const escapedFlexible = escapeXml(flexiblePattern);
             
-            // Check if the label exists without underscores
-            const labelOnly = escapeXml(label);
-            if (modifiedXml.includes(labelOnly)) {
-              console.log(`🔍 DEBUG: Found label "${label}" but not with underscores`);
-              // Try to find the label followed by any underscores
-              const labelWithAnyUnderscores = labelOnly + '\\s*_+';
-              const regex = new RegExp(labelWithAnyUnderscores, 'g');
-              const matches = modifiedXml.match(regex);
-              if (matches && matches.length > 0) {
-                console.log(`🔍 DEBUG: Found label with underscores: "${matches[0]}"`);
-                // Replace the first match
-                const replacement = escapeXml(`${label} ${placement.answer}`);
-                modifiedXml = modifiedXml.replace(matches[0], replacement);
-                matched = true;
-                replacementCount++;
-                console.log(`✅ Strategy 1: Label match (debug) - "${label}"`);
+            if (modifiedXml.includes(escapedFlexible)) {
+              const replacement = escapeXml(`${label} ${placement.answer}`);
+              modifiedXml = modifiedXml.replace(escapedFlexible, replacement);
+              matched = true;
+              replacementCount++;
+              console.log(`✅ Strategy 1b: Flexible pattern match - "${label}"`);
+            } else {
+              // Strategy 1c: Try just the label without underscores
+              const labelOnly = escapeXml(label);
+              if (modifiedXml.includes(labelOnly)) {
+                // Find the line with the label and replace the underscores
+                const lines = modifiedXml.split('\n');
+                for (let i = 0; i < lines.length; i++) {
+                  if (lines[i].includes(labelOnly)) {
+                    const lineWithAnswer = lines[i].replace(/_{5,}/, placement.answer);
+                    lines[i] = lineWithAnswer;
+                    modifiedXml = lines.join('\n');
+                    matched = true;
+                    replacementCount++;
+                    console.log(`✅ Strategy 1c: Label-only match - "${label}"`);
+                    break;
+                  }
+                }
+              } else {
+                // Strategy 1d: Try AI-assisted field filling
+                console.log(`🔍 DEBUG: All pattern matching failed, trying AI assistance for: "${placement.pattern}"`);
+                
+                try {
+                  const aiResult = await fillStandaloneFieldWithAI(
+                    modifiedXml,
+                    placement.question,
+                    placement.answer,
+                    placement.pattern
+                  );
+                  
+                  if (aiResult.success) {
+                    modifiedXml = aiResult.modifiedXml;
+                    matched = true;
+                    replacementCount++;
+                    console.log(`✅ Strategy 1d: AI-assisted match - "${placement.question}"`);
+                  } else {
+                    console.log(`❌ AI assistance failed for: "${placement.question}"`);
+                  }
+                } catch (error) {
+                  console.error(`❌ AI assistance error for: "${placement.question}":`, error);
+                }
               }
             }
           }
         }
         
-        // STRATEGY 1.5: Table cell filling (proper structure-aware)
+        // STRATEGY 1.5: Simplified table cell filling using precise coordinates
         if (!matched && placement.location?.type === 'table') {
           console.log(`📋 Table cell placement: table ${placement.location.tableIndex}, row ${placement.location.rowIndex}, cell ${placement.location.cellIndex}`);
           
           try {
-            // Find the specific table and cell using coordinates
-            const tableRegex = new RegExp(`<w:tbl[^>]*>(.*?)<\/w:tbl>`, 'gs');
+            // Parse table structure once and cache it
+            const tableRegex = /<w:tbl[^>]*>(.*?)<\/w:tbl>/g;
             const tableMatches = modifiedXml.match(tableRegex);
             
-            console.log(`🔍 Found ${tableMatches?.length || 0} tables in document`);
+            const tableIndex = placement.location.tableIndex ?? -1;
+            const rowIndex = placement.location.rowIndex ?? -1;
+            const cellIndex = placement.location.cellIndex ?? -1;
             
-            if (tableMatches && tableMatches[placement.location.tableIndex]) {
-              const targetTableXml = tableMatches[placement.location.tableIndex];
-              console.log(`🔍 Target table XML length: ${targetTableXml.length}`);
+            if (!tableMatches || tableIndex < 0 || tableIndex >= tableMatches.length) {
+              console.log(`⚠️ Table not found: [${tableIndex}]`);
+              console.log(`🔍 Available table indices: 0-${(tableMatches?.length || 1) - 1}`);
+              continue;
+            }
+            
+            const targetTableXml = tableMatches[tableIndex];
+            console.log(`🔍 Target table XML length: ${targetTableXml.length}`);
+            
+            // Parse rows in the table
+            const rowRegex = /<w:tr[^>]*>(.*?)<\/w:tr>/g;
+            const rowMatches = targetTableXml.match(rowRegex);
+            
+            if (!rowMatches || rowIndex < 0 || rowIndex >= rowMatches.length) {
+              console.log(`⚠️ Row not found: [${tableIndex}][${rowIndex}]`);
+              console.log(`🔍 Available row indices: 0-${(rowMatches?.length || 1) - 1}`);
+              continue;
+            }
+            
+            const targetRowXml = rowMatches[rowIndex];
+            console.log(`🔍 Target row XML: ${targetRowXml.substring(0, 200)}...`);
+            
+            // Parse cells in the row
+            const cellRegex = /<w:tc[^>]*>(.*?)<\/w:tc>/g;
+            const cellMatches = targetRowXml.match(cellRegex);
+            
+            if (!cellMatches || cellIndex < 0 || cellIndex >= cellMatches.length) {
+              console.log(`⚠️ Cell not found: [${tableIndex}][${rowIndex}][${cellIndex}]`);
+              console.log(`🔍 Available cell indices: 0-${(cellMatches?.length || 1) - 1}`);
+              continue;
+            }
+            
+            const targetCellXml = cellMatches[cellIndex];
+            const escapedAnswer = escapeXml(placement.answer);
+            
+            console.log(`🔍 Filling cell with answer: "${placement.answer}"`);
+            console.log(`🔍 Escaped answer: "${escapedAnswer}"`);
+            
+            // Single, robust approach: Replace all text content in the cell
+            const filledCellXml = targetCellXml.replace(
+              /<w:t[^>]*>.*?<\/w:t>/g, 
+              `<w:t>${escapedAnswer}</w:t>`
+            );
+            
+            // Verify the replacement worked
+            if (filledCellXml.includes(`<w:t>${escapedAnswer}</w:t>`)) {
+              // Replace the cell in the row
+              const filledRowXml = targetRowXml.replace(targetCellXml, filledCellXml);
               
-              // Find the specific row within the table
-              const rowRegex = /<w:tr[^>]*>(.*?)<\/w:tr>/gs;
-              const rowMatches = targetTableXml.match(rowRegex);
+              // Replace the row in the table
+              const filledTableXml = targetTableXml.replace(targetRowXml, filledRowXml);
               
-              console.log(`🔍 Found ${rowMatches?.length || 0} rows in table`);
+              // Replace the table in the document
+              modifiedXml = modifiedXml.replace(targetTableXml, filledTableXml);
               
-              if (rowMatches && rowMatches[placement.location.rowIndex]) {
-                const targetRowXml = rowMatches[placement.location.rowIndex];
-                console.log(`🔍 Target row XML: ${targetRowXml.substring(0, 200)}...`);
-                
-                // Find the specific cell within the row
-                const cellRegex = /<w:tc[^>]*>(.*?)<\/w:tc>/gs;
-                const cellMatches = targetRowXml.match(cellRegex);
-                
-                console.log(`🔍 Found ${cellMatches?.length || 0} cells in row`);
-                
-                if (cellMatches && cellMatches[placement.location.cellIndex]) {
-                  const targetCellXml = cellMatches[placement.location.cellIndex];
-                  
-                  // Check if cell is empty or contains only whitespace/formatting
-                  const cellTextMatch = targetCellXml.match(/<w:t[^>]*>(.*?)<\/w:t>/);
-                  const cellText = cellTextMatch ? cellTextMatch[1] : '';
-                  const isEmpty = !cellText || cellText.trim() === '' || cellText.trim() === '&nbsp;';
-                  
-                  console.log(`🔍 Cell content: "${cellText}" (isEmpty: ${isEmpty})`);
-                  console.log(`🔍 Full cell XML: ${targetCellXml.substring(0, 300)}...`);
-                  
-                  // ALWAYS replace cell content for table cells (don't check if empty)
-                  const escapedAnswer = escapeXml(placement.answer);
-                  
-                  // Method 1: Replace existing text content
-                  let filledCellXml = targetCellXml.replace(
-                    /<w:t[^>]*>.*?<\/w:t>/g, 
-                    `<w:t>${escapedAnswer}</w:t>`
-                  );
-                  
-                  // Method 2: If no text element exists, add one
-                  if (!filledCellXml.includes('<w:t>')) {
-                    // Find the paragraph element and add text
-                    filledCellXml = filledCellXml.replace(
-                      /(<w:p[^>]*>)(.*?)(<\/w:p>)/s,
-                      `$1$2<w:r><w:t>${escapedAnswer}</w:t></w:r>$3`
-                    );
-                  }
-                  
-                  // Replace the cell in the row
-                  const filledRowXml = targetRowXml.replace(targetCellXml, filledCellXml);
-                  
-                  // Replace the row in the table
-                  const filledTableXml = targetTableXml.replace(targetRowXml, filledRowXml);
-                  
-                  // Replace the table in the document
-                  modifiedXml = modifiedXml.replace(targetTableXml, filledTableXml);
-                  
-                  matched = true;
-                  replacementCount++;
-                  console.log(`✅ Strategy 1.5: Table cell filled - [${placement.location.tableIndex}][${placement.location.rowIndex}][${placement.location.cellIndex}] with "${placement.answer}"`);
-                } else {
-                  console.log(`⚠️ Cell not found: [${placement.location.tableIndex}][${placement.location.rowIndex}][${placement.location.cellIndex}]`);
-                  console.log(`🔍 Available cell indices: 0-${(cellMatches?.length || 1) - 1}`);
-                }
+              // Final validation: verify the answer is actually in the document
+              const finalCheck = modifiedXml.includes(`<w:t>${escapedAnswer}</w:t>`);
+              if (finalCheck) {
+                matched = true;
+                replacementCount++;
+                console.log(`✅ Strategy 1.5: Table cell filled - [${tableIndex}][${rowIndex}][${cellIndex}] with "${placement.answer}"`);
               } else {
-                console.log(`⚠️ Row not found: [${placement.location.tableIndex}][${placement.location.rowIndex}]`);
-                console.log(`🔍 Available row indices: 0-${(rowMatches?.length || 1) - 1}`);
+                console.log(`❌ Final validation failed: Answer not found in document after replacement`);
               }
             } else {
-              console.log(`⚠️ Table not found: [${placement.location.tableIndex}]`);
-              console.log(`🔍 Available table indices: 0-${(tableMatches?.length || 1) - 1}`);
+              console.log(`❌ Failed to replace text in cell`);
             }
+            
           } catch (error) {
             console.error(`❌ Table cell filling error:`, error);
           }
         }
         
-        // STRATEGY 1.6: Smart table field filling (for patterns like "Control Method" without coordinates)
-        if (!matched && !placement.pattern.includes('_') && !placement.pattern.includes('☐') && !placement.pattern.includes(':')) {
-          const escapedAnswer = escapeXml(placement.answer);
-          const pattern = escapeXml(placement.pattern);
-          
-          console.log(`🔍 Attempting smart table filling for pattern: "${pattern}"`);
-          
-          // Check if pattern appears in a table context
-          const tableRegex = new RegExp(
-            `<w:tbl[^>]*>.*?${pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*?</w:tbl>`,
-            'gs'
-          );
-          
-          if (tableRegex.test(modifiedXml)) {
-            console.log(`📋 Detected table context for "${placement.pattern}"`);
-            
-            // Find the table and get its structure
-            const tableMatches = modifiedXml.match(/<w:tbl[^>]*>(.*?)<\/w:tbl>/gs);
-            
-            if (tableMatches && tableMatches.length > 0) {
-              const tableXml = tableMatches[0]; // Use first table
-              console.log(`🔍 Processing table with ${tableXml.length} characters`);
-              
-              // Find all rows in the table
-              const rowRegex = /<w:tr[^>]*>(.*?)<\/w:tr>/gs;
-              const rowMatches = tableXml.match(rowRegex);
-              
-              if (rowMatches && rowMatches.length > 1) { // At least header + 1 data row
-                console.log(`🔍 Found ${rowMatches.length} rows in table`);
-                
-                // Find the header row to identify column positions
-                const headerRow = rowMatches[0];
-                const headerCells = headerRow.match(/<w:tc[^>]*>(.*?)<\/w:tc>/gs) || [];
-                
-                console.log(`🔍 Found ${headerCells.length} header cells`);
-                
-                // Find which column contains our pattern
-                let targetColumnIndex = -1;
-                for (let i = 0; i < headerCells.length; i++) {
-                  const cellText = headerCells[i].match(/<w:t[^>]*>(.*?)<\/w:t>/);
-                  const cellContent = cellText ? cellText[1].trim() : '';
-                  
-                  if (cellContent.includes(pattern)) {
-                    targetColumnIndex = i;
-                    console.log(`🎯 Found pattern "${pattern}" in column ${i}`);
-                    break;
-                  }
-                }
-                
-                if (targetColumnIndex >= 0) {
-                  // Find the first data row (skip header row 0)
-                  for (let rowIndex = 1; rowIndex < rowMatches.length; rowIndex++) {
-                    const dataRow = rowMatches[rowIndex];
-                    const dataCells = dataRow.match(/<w:tc[^>]*>(.*?)<\/w:tc>/gs) || [];
-                    
-                    if (dataCells[targetColumnIndex]) {
-                      const targetCell = dataCells[targetColumnIndex];
-                      const cellTextMatch = targetCell.match(/<w:t[^>]*>(.*?)<\/w:t>/);
-                      const cellText = cellTextMatch ? cellTextMatch[1] : '';
-                      
-                      console.log(`🔍 Cell at row ${rowIndex}, col ${targetColumnIndex}: "${cellText}"`);
-                      
-                      // Fill the cell regardless of current content
-                      const filledCellXml = targetCell.replace(
-                        /<w:t[^>]*>.*?<\/w:t>/g, 
-                        `<w:t>${escapedAnswer}</w:t>`
-                      );
-                      
-                      // Replace in the document
-                      modifiedXml = modifiedXml.replace(targetCell, filledCellXml);
-                      
-                      matched = true;
-                      replacementCount++;
-                      console.log(`✅ Strategy 1.6: Table cell filled at row ${rowIndex}, col ${targetColumnIndex} with "${placement.answer}"`);
-                      break;
-                    }
-                  }
-                } else {
-                  console.log(`⚠️ Pattern "${pattern}" not found in table headers`);
-                }
-              } else {
-                console.log(`⚠️ Table has insufficient rows (${rowMatches?.length || 0})`);
-              }
-            } else {
-              console.log(`⚠️ No tables found in document`);
-            }
-          } else {
-            console.log(`⚠️ Pattern "${pattern}" not found in table context`);
-          }
-        }
+        // STRATEGY 1.6: Removed - was causing issues with incorrect field mapping
+        // The AI field detection should now provide precise coordinates for all table fields
         
         // STRATEGY 2: Checkbox
         if (!matched && placement.pattern.includes('☐')) {
@@ -333,7 +277,12 @@ export async function fillWordDocument(
       }
     }
 
-    console.log(`Completed ${replacementCount} replacements in Word document`);
+    console.log(`✅ Completed ${replacementCount} replacements in Word document`);
+    console.log(`📊 Replacement summary:`);
+    console.log(`   - Total placements processed: ${fieldMap.placements.length}`);
+    console.log(`   - Successful replacements: ${replacementCount}`);
+    console.log(`   - Failed placements: ${fieldMap.placements.length - replacementCount}`);
+    console.log(`   - Unplaceable questions: ${fieldMap.unplaceable.length}`);
 
     // Update the document.xml in the zip
     zip.file('word/document.xml', modifiedXml);
@@ -347,7 +296,7 @@ export async function fillWordDocument(
 
     return Buffer.from(modifiedBuffer);
 
-  } catch (error) {
+  } catch (error: unknown) {
     console.error('Error filling Word document:', error);
     throw new Error(`Failed to fill Word document: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
@@ -478,12 +427,12 @@ export async function fillCsvDocument(
             reject(error);
           }
         },
-        error: (error) => {
-          reject(new Error(`CSV processing error: ${error.message}`));
+        error: (error: unknown) => {
+          reject(new Error(`CSV processing error: ${error instanceof Error ? error.message : 'Unknown error'}`));
         },
       });
     });
-  } catch (error) {
+  } catch (error: unknown) {
     console.error('Error filling CSV document:', error);
     throw new Error('Failed to fill CSV document');
   }
@@ -506,17 +455,15 @@ export async function fillDocument(
     
     switch (docType) {
       case 'word':
-      case 'docx':
         return await fillWordDocument(originalBuffer, fieldMap);
       case 'excel':
-      case 'xlsx':
         return await fillExcelDocument(originalBuffer, fieldMap);
       case 'csv':
         return await fillCsvDocument(originalBuffer, fieldMap);
       default:
         throw new Error(`Unsupported document type: ${docType}`);
     }
-  } catch (error) {
+  } catch (error: unknown) {
     console.error('Error filling document:', error);
     throw new Error(`Failed to fill document: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }

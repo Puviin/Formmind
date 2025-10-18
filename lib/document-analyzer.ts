@@ -90,6 +90,7 @@ export async function analyzeBlankForm(
     console.log('=== QUESTION EXTRACTION DEBUG ===');
     console.log('Full document text length:', text.length);
     console.log('Document text (first 2000 chars):', text.substring(0, 2000));
+    console.log('Document structure info:', JSON.stringify(structure, null, 2));
     
     // Check for table content in text
     if (text.includes('Process') || text.includes('Control Method')) {

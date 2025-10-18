@@ -5,6 +5,7 @@ import { generateEmbeddings, findBestMatch, findBestMatchWithFuzzy } from '@/lib
 import { fillDocument, getContentType } from '@/lib/document-filler';
 import { validateAutoFillResult, generateQualityReport } from '@/lib/document-validator';
 import { mapAnswersToDocumentFields } from '@/lib/document-field-mapper';
+import { detectFillableFieldsWithAI } from '@/lib/document-field-detector';
 import { parseDocument } from '@/lib/parsers';
 import type { AutoFillResponse, ApiResponse, QuestionMatch, AutoFillResult } from '@/lib/types';
 
@@ -58,6 +59,8 @@ export async function POST(request: NextRequest): Promise<NextResponse<ApiRespon
     console.log('Found questions:', questions);
     console.log('Number of questions found:', questions.length);
     console.log('Sample questions:', questions.slice(0, 10));
+    console.log('All extracted questions:');
+    questions.forEach((q, i) => console.log(`${i + 1}. "${q}"`));
 
     // Check if we have any questions in the knowledge base
     const { supabase } = await import('@/lib/supabase');
@@ -74,6 +77,9 @@ export async function POST(request: NextRequest): Promise<NextResponse<ApiRespon
         answersCount: q.answers?.length || 0
       }))
     });
+    
+    console.log('All questions in database:');
+    dbQuestions?.forEach((q, i) => console.log(`${i + 1}. "${q.canonical_text}" (${q.answers?.length || 0} answers)`));
 
     // Generate embeddings for questions
     const questionEmbeddings = await generateEmbeddings(questions);
@@ -87,12 +93,42 @@ export async function POST(request: NextRequest): Promise<NextResponse<ApiRespon
       const question = questions[i];
       const embedding = questionEmbeddings[i];
 
-      console.log(`DEBUG: Looking for match for question: "${question}"`);
-      const bestMatch = await findBestMatchWithFuzzy(embedding, question, 0.70, 70);
-      console.log(`DEBUG: Best match found:`, bestMatch ? `YES (confidence: ${bestMatch.similarity})` : 'NO');
+      console.log(`DEBUG: Looking for match for question ${i + 1}/${questions.length}: "${question}"`);
+      
+      // Try a focused set of key variations (reduced from 30+ to 5)
+      const questionVariations = [
+        question,
+        question.toLowerCase(),
+        question.replace(/\?$/, ''),
+        question.replace(/^what is your /, 'what is the '),
+        question.replace(/^what is the /, 'what is your '),
+      ];
+      
+      let bestMatch = null;
+      let bestVariation = question;
+      
+      for (const variation of questionVariations) {
+        // Only log if it's a different variation
+        if (variation !== question) {
+          console.log(`DEBUG: Trying variation: "${variation}"`);
+        }
+        
+        const match = await findBestMatchWithFuzzy(embedding, variation, 0.20, 20);
+        if (match && (!bestMatch || match.similarity > bestMatch.similarity)) {
+          bestMatch = match;
+          bestVariation = variation;
+          // Stop trying variations once we find a good match
+          if (match.similarity > 0.7) {
+            console.log(`DEBUG: Found high-confidence match (${match.similarity}), stopping variations`);
+            break;
+          }
+        }
+      }
+      
+      console.log(`DEBUG: Best match found:`, bestMatch ? `YES (confidence: ${bestMatch.similarity}) using variation: "${bestVariation}"` : 'NO');
       if (bestMatch) {
         console.log(`DEBUG: Match details:`, {
-          question: bestMatch.question.question_text,
+          question: bestMatch.question.canonical_text,
           similarity: bestMatch.similarity,
           answersCount: bestMatch.question.answers?.length || 0
         });
@@ -172,19 +208,45 @@ export async function POST(request: NextRequest): Promise<NextResponse<ApiRespon
       );
     }
 
-    // Parse document to get full text for AI mapping
+    // Parse document to get full text and XML for AI mapping
     const { text: documentText } = await parseDocument(buffer, fileType as 'docx' | 'xlsx' | 'csv', file.name);
+    
+    // Get document XML for enhanced AI field detection (for DOCX files)
+    let documentXml = '';
+    if (fileType === 'docx') {
+      try {
+        const JSZip = (await import('jszip')).default;
+        const zip = await JSZip.loadAsync(buffer);
+        documentXml = await zip.file('word/document.xml')?.async('string') || '';
+        console.log('Document XML loaded, length:', documentXml.length);
+      } catch (error) {
+        console.warn('Could not load document XML:', error);
+      }
+    }
 
-    // Use AI to map answers to exact document field locations
-    console.log('Mapping answers to document fields...');
-    const fieldMap = await mapAnswersToDocumentFields(
-      documentText,
-      file.name,
-      fileType,
-      structure,
-      questions,
-      matches
-    );
+    // Use enhanced AI to map answers to exact document field locations
+    console.log('Mapping answers to document fields with AI...');
+    let fieldMap;
+    
+    if (fileType === 'docx' && documentXml) {
+      // Use new AI-powered field detector for DOCX files
+      fieldMap = await detectFillableFieldsWithAI(
+        documentXml,
+        documentText,
+        questions,
+        matches
+      );
+    } else {
+      // Fall back to original field mapper for other file types
+      fieldMap = await mapAnswersToDocumentFields(
+        documentText,
+        file.name,
+        fileType,
+        structure,
+        questions,
+        matches
+      );
+    }
 
     console.log('Field mapping complete:', {
       placements: fieldMap.placements.length,
